@@ -23,6 +23,7 @@
 //
 // Linux only (inotify, signalfd, prctl): like the rest of the daemon.
 #pragma once
+#include "app-ports.h"
 #include "assets-serve.h"
 #include "sha256.h"
 #include "sproutd-wrangler.h"
@@ -152,6 +153,7 @@ struct Desired {
   // The app's environment (wrangler vars, .dev.vars, secrets.env, merged: the daemon's secrets file as text; empty for none).
   std::string env_text;
   long cpu_ms = -1;
+  long port = 0;  // dev.port: the listen port the app asks for (0 none). Whether it gets it is decided against the daemon's (src/app-ports.h, resolve_ports)
   // What the files are now, for "stable for two scans" and for noticing a change cheaply.
   std::string stamp;
 };
@@ -239,6 +241,7 @@ static bool read_app(const std::string& dir, const std::string& wrangler_overrid
     d.assets = assetsrv::encode(ac);
   }
   d.cpu_ms = c.cpu_ms;
+  d.port = c.dev_port;
   d.notes = c.notes;
   // The environment: the file's string vars, then .dev.vars (Wrangler's local secrets file), then secrets.env (the daemon's format), later ones winning.
   sproutd::EnvList vars = c.vars, dev_vars, secrets_env;
@@ -337,6 +340,7 @@ static Scan scan(const Options& o) {
 
 struct Deployed {
   std::string sha, secrets_sha, hosts, limits, services, assets;
+  long port = 0;  // the listen port the daemon has open for the app
   std::string copy, secrets_copy;  // the staged files' names (in mods/) the daemon was last given
   // What the daemon was given before the last deploy: the version it goes back to when it rolls the last one back (probation).
   std::string prev_sha, prev_secrets_sha, prev_copy, prev_secrets_copy;
@@ -359,7 +363,10 @@ struct Serve {
   // What the last reconcile did to each app it looked at (the row POST /reload answers with).
   //   result: "deployed" (a module, its environment or its settings were applied), "unchanged", "refused" (the daemon or the files refused it; the previous version serves),
   //   "rolled_back" (the daemon rolled this build back during probation and it is not sent again until the folder changes).
-  struct Outcome { std::string result = "unchanged", reason, version; };
+  //   warnings: things the deploy did not get that do not make it fail (the app serves by hostname anyway). Today one kind, "port": the app's own listen port (dev.port) was refused;
+  //   the module result is not touched (a deploy whose only trouble is its port is "deployed", or "unchanged" when nothing else changed).
+  struct Warning { std::string kind; long port = 0; std::string reason; };
+  struct Outcome { std::string result = "unchanged", reason, version; std::vector<Warning> warnings; };
   std::map<std::string, Outcome> outcome;
   // A build the daemon rolled back during its probation: KEY (module sha : secrets sha) is what the folder held then. While the folder holds that same key the build is not
   // deployed again (a deploy of it would clear the daemon's rolled-back mark and put the bad build back, once a scan).
@@ -429,11 +436,22 @@ struct Serve {
     if (!o.verbose) c += "quiet\n";  // the daemon prints no start notices but errors (src/native-host.cpp, `quiet`)
     c += "admin " + admin + "\nsandbox open\nboot lazy\nreap-ms " + std::to_string(o.reap_ms) + "\ndrain-ms 10000\n";
     c += "shutdown-delay-ms " + std::to_string(o.shutdown_delay_ms) + "\nready-path on\n";
+    // Each app's own port: on a cold start nothing is held, so the lowest id keeps a port two ask for. The daemon would drop a bad line's port too, but the refusal is made here
+    // so that the reconcile after the start says it (a refused port is a warning on the reload row).
+    std::map<std::string, long> granted;
+    {
+      std::vector<appports::Ask> asks;
+      for (const auto& [id, d] : s.apps) asks.push_back({id, d.port});
+      std::map<std::string, std::string> refused;
+      std::set<std::string> on_main;
+      appports::resolve(asks, {}, o.port, granted, refused, on_main);
+    }
     for (const auto& [id, d] : s.apps) {
       Staged st;
       if (!staged(d, st)) continue;
       c += "app " + id + " " + st.copy + "\n";
       Deployed dep;
+      if (granted.count(id)) { c += "app-port " + id + " " + std::to_string(granted[id]) + "\n"; dep.port = granted[id]; }
       dep.sha = st.sha;
       dep.copy = basename_of(st.copy);
       if (!st.secrets_copy.empty()) { c += "secrets " + id + " " + st.secrets_copy + "\n"; dep.secrets_sha = st.secrets_sha; dep.secrets_copy = basename_of(st.secrets_copy); }
@@ -515,6 +533,29 @@ struct Serve {
     }
     return true;
   }
+  // The daemon's ports (the admin verb `ports`): `port ID PORT open` or `port ID PORT refused WHY`.
+  struct LivePort { long port = 0; bool open = false; std::string why; };
+  bool read_ports(std::map<std::string, LivePort>& out) {
+    std::string r;
+    if (!admin_call(admin, "ports", r) || (!ok_reply(r) && r.find("\nok ") == std::string::npos)) return false;  // the reply is lines of `port ...` then `ok N`
+    size_t at = 0;
+    while (at < r.size()) {
+      size_t end = r.find('\n', at);
+      if (end == std::string::npos) end = r.size();
+      const std::string line = r.substr(at, end - at);
+      at = end + 1;
+      if (line.compare(0, 5, "port ")) continue;
+      const size_t a = line.find(' ', 5), b = a == std::string::npos ? a : line.find(' ', a + 1), c = b == std::string::npos ? b : line.find(' ', b + 1);
+      if (a == std::string::npos || b == std::string::npos) continue;
+      LivePort p;
+      p.port = strtol(line.c_str() + a + 1, nullptr, 10);
+      const std::string state = line.substr(b + 1, c == std::string::npos ? std::string::npos : c - b - 1);
+      p.open = state == "open";
+      if (c != std::string::npos) p.why = line.substr(c + 1);
+      out[line.substr(5, a - 5)] = p;
+    }
+    return true;
+  }
   static std::string vid_of(const std::string& module_path) {
     const std::string n = basename_of(module_path);
     return n.size() == 19 && !n.compare(16, 3, ".so") ? n.substr(0, 16) : "";
@@ -549,6 +590,30 @@ struct Serve {
     outcome.clear();
     std::map<std::string, Live> live;
     if (!read_list(live)) { say("the daemon did not answer `list`"); return; }
+    // Each app's own port: who gets what, given what the daemon holds now (a running app keeps its port; a new one cannot take it) and what is asked. Ports an app gave up or
+    // moves are released before any is claimed, so a port can pass from one app to another in one pass whatever their order.
+    std::map<std::string, LivePort> live_ports;
+    read_ports(live_ports);
+    std::map<std::string, long> granted;
+    std::map<std::string, std::string> port_refused;
+    std::set<std::string> port_on_main;
+    {
+      std::vector<appports::Ask> asks;
+      std::map<std::string, long> holding;
+      for (const auto& [id, d] : s.apps) asks.push_back({id, d.port});
+      for (const auto& [id, p] : live_ports) if (p.open) holding[id] = p.port;
+      appports::resolve(asks, holding, port_actual ? port_actual : o.port, granted, port_refused, port_on_main);
+      for (const auto& [id, d] : s.apps) {
+        if (!only.empty() && id != only) continue;
+        auto lp = live_ports.find(id);
+        if (lp == live_ports.end() || !lp->second.open) continue;
+        const long want = granted.count(id) ? granted[id] : 0;
+        if (lp->second.port != want) {
+          const std::string r = admin_line("app-port " + id + " -");
+          if (ok_reply(r)) { lp->second.open = false; if (applied.count(id)) applied[id].port = 0; }
+        }
+      }
+    }
     const double now = mono();
     for (const auto& [id, d] : s.apps) {
       if (!only.empty() && id != only) continue;
@@ -654,11 +719,40 @@ struct Serve {
         const std::string r = admin_line("assets " + id + " " + (d.assets.empty() ? "-" : d.assets));
         if (ok_reply(r)) { dep.assets = d.assets; applied_now(); } else { say(id + ": assets refused: " + r); refused_now("assets refused: " + r); }
       }
+      std::vector<Warning> warnings;
+      {
+        // A refused port is a warning, not a refusal: the module is deployed and the app serves by hostname, so the row keeps its result and carries the warning.
+        auto lp = live_ports.find(id);
+        const long have_port = lp != live_ports.end() && lp->second.open ? lp->second.port : 0;
+        const long want_port = granted.count(id) ? granted[id] : 0;
+        auto port_warning = [&](const std::string& why) {
+          const std::string line = id + ": " + why + "; the app is served by hostname without its port";
+          if (reported.insert(line).second) say(line);
+          warnings.push_back({"port", d.port, appports::reason(why, d.port)});
+        };
+        if (want_port > 0 && have_port != want_port) {
+          const std::string r = admin_line("app-port " + id + " " + std::to_string(want_port));
+          if (ok_reply(r)) {
+            dep.port = want_port;
+            say(id + ": listening on port " + std::to_string(want_port) + (o.listen_host != "127.0.0.1" && o.listen_host != "::1" ? " (beyond this machine, like the main port; there is no TLS)" : ""));
+            applied_now();
+          } else port_warning(r.compare(0, 6, "error ") ? r : r.substr(6));
+        } else if (want_port == 0 && port_refused.count(id)) {
+          // Refused here, before the daemon was asked: ask it, so that it records the refusal too (GET /apps, `list --json` and the `ports` verb show it) in its own words.
+          if (lp == live_ports.end() || lp->second.open || lp->second.port != d.port) admin_line("app-port " + id + " " + std::to_string(d.port));
+          port_warning(port_refused[id]);
+        } else if (port_on_main.count(id)) {
+          // dev.port is the main port (wrangler writes 8787, which is also this serve's default): no refusal and no listener of its own, the app is reached on the main listener by hostname.
+          const std::string line = id + ": dev.port " + std::to_string(d.port) + " is this daemon's own port; the app is reached on it by hostname, no port of its own is opened";
+          if (reported.insert(line).second) say(line);
+        }
+      }
       const std::string svc = join(d.services, ",");
       if (svc != dep.services) {
         const std::string r = admin_line("services " + id + " " + (svc.empty() ? "-" : svc));
         if (ok_reply(r)) { dep.services = svc; applied_now(); } else { say(id + ": services refused: " + r); refused_now("services refused: " + r); }
       }
+      out.warnings = warnings;
       outcome[id] = out;
     }
     // Apps the daemon holds that the folder no longer has: removed after the grace period (never at once: a swap renames the old folder away first).
@@ -686,7 +780,9 @@ struct Serve {
   //   GET /logs/ID[?lines=N]   the app's last lines (a JSON array, N up to 1000, default 100)
   //   GET /tail/ID[,ID...]|*   log lines, requests and exceptions as JSON lines, until the client closes
   //   POST /reload       rescan the targets now and deploy what changed (an operator who just wrote files does not wait for the scan):
-  //                      {"ok":true,"apps":N,"results":[ROW...]}, ROW = {"id","version","result","reason"}, one per app looked at (not apps still waiting for a scan)
+  //                      {"ok":true,"apps":N,"results":[ROW...]}, ROW = {"id","version","result","reason","warnings"}, one per app looked at (not apps still waiting for a scan).
+  //                      warnings: [{"kind":"port","port":N,"reason":"..."}], empty for none: the app's own port (dev.port) was refused (below 1024, another app's, held by another program).
+  //                      The app is deployed and serves by hostname; the row's result is not "refused" for that.
   //   POST /reload/ID    the same for the app ID alone (its id, the wrangler `name`): the row ({"ok":true,"id","version","result","reason"}), 404 for an id with no folder.
   //                      It answers after the swap, not after probation: "deployed" means the new version serves; the verdict on its first requests is
   //                      GET /apps (`probation`, `rolledBackAt`, `rolledBackReason`). result: deployed | unchanged | refused | rolled_back.
@@ -782,7 +878,7 @@ struct Serve {
     return true;
   }
 
-  struct AppRow { std::string id, state, module, version; long pid = -1; std::vector<std::string> hosts; };
+  struct AppRow { std::string id, state, module, version; long pid = -1; std::vector<std::string> hosts; long port = 0; std::string port_refused; };
   bool list_apps(std::vector<AppRow>& rows) {
     std::string r;
     if (!admin_call(admin, "list", r)) return false;
@@ -806,15 +902,24 @@ struct Serve {
       for (size_t i = 4; i < w.size(); i++) row.hosts.push_back(w[i]);
       rows.push_back(std::move(row));
     }
+    std::map<std::string, LivePort> ports;
+    if (read_ports(ports)) for (auto& row : rows) {
+      auto p = ports.find(row.id);
+      if (p == ports.end()) continue;
+      if (p->second.open) row.port = p->second.port;
+      else row.port_refused = "port " + std::to_string(p->second.port) + " refused: " + p->second.why;
+    }
     return true;
   }
 
   std::string targets_json() { std::string out = "["; for (size_t i = 0; i < o.targets.size(); i++) out += (i ? "," : "") + jstr(o.targets[i]); return out + "]"; }
   std::string isolation_text() { std::string r; return admin_call(admin, "isolation", r, 5000) && ok_reply(r) && r.size() > 3 ? r.substr(3) : ""; }
 
-  // One app's row of a reload: result deployed | unchanged | refused | rolled_back, and the reason for the last two.
+  // One app's row of a reload: result deployed | unchanged | refused | rolled_back, the reason for the last two, and the warnings (a refused port).
   std::string result_row(const std::string& id, const Outcome& out, bool request_ok = false) {
-    return std::string("{") + (request_ok ? "\"ok\":true," : "") + "\"id\":" + jstr(id) + ",\"version\":" + (out.version.empty() ? "null" : jstr(out.version)) + ",\"result\":" + jstr(out.result) + ",\"reason\":" + (out.reason.empty() ? "null" : jstr(out.reason)) + "}";
+    std::string warnings;
+    for (const auto& w : out.warnings) warnings += std::string(warnings.empty() ? "" : ",") + "{\"kind\":" + jstr(w.kind) + ",\"port\":" + std::to_string(w.port) + ",\"reason\":" + jstr(w.reason) + "}";
+    return std::string("{") + (request_ok ? "\"ok\":true," : "") + "\"id\":" + jstr(id) + ",\"version\":" + (out.version.empty() ? "null" : jstr(out.version)) + ",\"result\":" + jstr(out.result) + ",\"reason\":" + (out.reason.empty() ? "null" : jstr(out.reason)) + ",\"warnings\":[" + warnings + "]}";
   }
 
   // One complete request. Returns true when the connection is finished (closed by the caller), false when it became a stream.
@@ -866,7 +971,7 @@ struct Serve {
         const bool rolled = st != status.end() && st->second.rolled;
         body += std::string(i ? "," : "") + "{\"id\":" + jstr(r.id) + ",\"state\":" + jstr(r.state) + ",\"pid\":" + (r.pid >= 0 ? std::to_string(r.pid) : "null") + ",\"version\":" + jstr(r.version) + ",\"hosts\":[";
         for (size_t k = 0; k < r.hosts.size(); k++) body += (k ? "," : "") + jstr(r.hosts[k]);
-        body += std::string("],\"probation\":") + (st != status.end() && st->second.probation ? "true" : "false") + ",\"rolledBackAt\":" + (rolled ? std::to_string(st->second.at) : "null") + ",\"rolledBackVersion\":" + (rolled ? jstr(st->second.version) : "null") + ",\"rolledBackReason\":" + (rolled ? jstr(st->second.reason) : "null") + "}";
+        body += std::string("],\"port\":") + (r.port > 0 ? std::to_string(r.port) : "null") + ",\"portRefused\":" + (r.port_refused.empty() ? "null" : jstr(r.port_refused)) + ",\"probation\":" + (st != status.end() && st->second.probation ? "true" : "false") + ",\"rolledBackAt\":" + (rolled ? std::to_string(st->second.at) : "null") + ",\"rolledBackVersion\":" + (rolled ? jstr(st->second.version) : "null") + ",\"rolledBackReason\":" + (rolled ? jstr(st->second.reason) : "null") + "}";
       }
       respond_json(c.fd, 200, "OK", body + "]");
       return true;
@@ -1080,7 +1185,7 @@ static std::string help_text() {
     "\n"
     "Output is plain text, without colours: the serving line, one line per app with its hostnames, what the apps print, and errors.\n"
     "\n"
-    "sproutd list prints APP, STATE, PID and MEMORY (PSS in MiB) for each app and a total. --verbose adds each app's version and hostnames and a closing\n"
+    "sproutd list prints APP, STATE, PID and MEMORY (PSS in MiB) for each app and a total. --verbose adds each app's version, its own port (dev.port) and hostnames and a closing\n"
     "'ok N' line (SPROUTD_VERBOSE=1 does the same); --json prints one JSON document with every field.\n"
     "\n"
     "Options:\n"
@@ -1315,8 +1420,25 @@ static int serve_main(int argc, char** argv) {
   std::string isolation;
   if (o.verbose) { std::string r; if (admin_call(S.admin, "isolation", r, 5000) && ok_reply(r)) isolation = r.substr(3); }
   say("serving " + std::to_string(first.apps.size()) + " app(s) on http://" + (shown.find(':') != std::string::npos ? "[" + shown + "]" : shown) + ":" + std::to_string(port) + (isolation.empty() ? "" : " (" + isolation + ")"));
-  for (const auto& [id, d] : first.apps) say("  " + id + " <- " + Serve::join(d.routes, " "));
-  if (o.listen_host != "127.0.0.1" && o.listen_host != "::1") say("listening beyond this machine: the apps run as this user with no sandbox but their limits, and there is no TLS: put a proxy in front of it");
+  {
+    // The ports the daemon opened for the apps (an app's own `dev.port`), and those it could not: said here, beside the routes.
+    std::map<std::string, Serve::LivePort> opened;
+    S.read_ports(opened);
+    const std::string shown_host = shown.find(':') != std::string::npos ? "[" + shown + "]" : shown;
+    for (const auto& [id, d] : first.apps) {
+      auto p = opened.find(id);
+      say("  " + id + " <- " + Serve::join(d.routes, " ") + (p != opened.end() && p->second.open ? " and http://" + shown_host + ":" + std::to_string(p->second.port) : ""));
+      if (p != opened.end() && !p->second.open) say("  " + id + ": " + p->second.why + "; the app is served by hostname without its port");
+    }
+  }
+  if (o.listen_host != "127.0.0.1" && o.listen_host != "::1") {
+    // The apps' own ports are bound on the same addresses as the main port: each is one more door, with no TLS, to one app.
+    std::map<std::string, Serve::LivePort> app_ports;
+    S.read_ports(app_ports);
+    std::string ports;
+    for (const auto& [id, p] : app_ports) if (p.open) ports += (ports.empty() ? "" : ", ") + std::to_string(p.port) + " (" + id + ")";
+    say("listening beyond this machine: the apps run as this user with no sandbox but their limits, and there is no TLS: put a proxy in front of it" + (ports.empty() ? "" : "; the apps' own ports are open on the same addresses: " + ports));
+  }
   if (o.verbose) say("admin API " + S.api + " (mode 0600; a bearer token from " + S.token_path + " is required); state " + o.state);
 
   // The loop: events from the folder, signals, and a rescan every --rescan-ms.
@@ -1530,11 +1652,13 @@ static int client_main(const std::string& command, int argc, char** argv) {
     if (status != 200) return fail("the serve answered " + std::to_string(status) + ": " + body);
     sproutd::Json j;
     if (!parse(j)) return 1;
-    struct Row { std::string id, state, version; long pid = -1, kib = -1; std::vector<std::string> hosts; };
+    struct Row { std::string id, state, version, port_refused; long pid = -1, kib = -1, port = 0; std::vector<std::string> hosts; };
     std::vector<Row> rows;
     for (const auto& app : j.a) {
-      const sproutd::Json *id = field(app, "id"), *st = field(app, "state"), *pid = field(app, "pid"), *version = field(app, "version"), *hosts = field(app, "hosts");
+      const sproutd::Json *id = field(app, "id"), *st = field(app, "state"), *pid = field(app, "pid"), *version = field(app, "version"), *hosts = field(app, "hosts"), *port = field(app, "port"), *port_refused = field(app, "portRefused");
       Row r;
+      if (port && port->type == sproutd::Json::Num) r.port = (long)port->n;
+      if (port_refused && port_refused->type == sproutd::Json::Str) r.port_refused = port_refused->s;
       r.id = id ? id->s : "?";
       r.state = st ? st->s : "?";
       if (pid && pid->type == sproutd::Json::Num) r.pid = (long)pid->n;
@@ -1565,7 +1689,7 @@ static int client_main(const std::string& command, int argc, char** argv) {
         const Row& r = rows[i];
         out += std::string(i ? "," : "") + "{\"id\":" + Serve::jstr(r.id) + ",\"state\":" + Serve::jstr(r.state) + ",\"pid\":" + (r.pid >= 0 ? std::to_string(r.pid) : "null") + ",\"version\":" + Serve::jstr(r.version) + ",\"hosts\":[";
         for (size_t k = 0; k < r.hosts.size(); k++) out += (k ? "," : "") + Serve::jstr(r.hosts[k]);
-        out += std::string("],\"pss_kib\":") + (r.kib >= 0 ? std::to_string(r.kib) : "null") + "}";
+        out += std::string("],\"port\":") + (r.port > 0 ? std::to_string(r.port) : "null") + ",\"portRefused\":" + (r.port_refused.empty() ? "null" : Serve::jstr(r.port_refused)) + ",\"pss_kib\":" + (r.kib >= 0 ? std::to_string(r.kib) : "null") + "}";
       }
       out += "],\"awake\":" + std::to_string(awake) + ",\"memory\":{\"pss_kib\":" + (known ? std::to_string(total_kib) : "null") + ",\"processes\":" + std::to_string(pss.size()) + ",\"launcher_pid\":" + (launcher > 0 ? std::to_string(launcher) : "null") + ",\"launcher_pss_kib\":" + (launcher > 0 && pss[launcher] >= 0 ? std::to_string(pss[launcher]) : "null") + ",\"daemon_pid\":" + (daemon_pid > 0 ? std::to_string(daemon_pid) : "null") + ",\"daemon_pss_kib\":" + (daemon_pid > 0 && pss[daemon_pid] >= 0 ? std::to_string(pss[daemon_pid]) : "null") + "}}";
       printf("%s\n", out.c_str());
@@ -1575,19 +1699,20 @@ static int client_main(const std::string& command, int argc, char** argv) {
     std::vector<std::vector<std::string>> table;
     if (!rows.empty()) {
       table.push_back({"APP", "STATE", "PID", "MEMORY"});
-      if (verbose) { table[0].push_back("VERSION"); table[0].push_back("HOSTS"); }
+      if (verbose) { table[0].push_back("VERSION"); table[0].push_back("PORT"); table[0].push_back("HOSTS"); }
     }
     for (const auto& r : rows) {
       std::vector<std::string> cells = {r.id, r.state, r.pid > 0 ? std::to_string(r.pid) : "", r.pid > 0 ? (r.kib >= 0 ? mib_text(r.kib) : "n/a") : ""};
       if (verbose) {
         cells.push_back(r.version.empty() ? "-" : r.version);
+        cells.push_back(r.port > 0 ? std::to_string(r.port) : !r.port_refused.empty() ? "refused" : "-");  // the reason is in --json (portRefused) and in the serve's output
         std::string hosts;
         for (const auto& h : r.hosts) hosts += (hosts.empty() ? "" : " ") + h;
         cells.push_back(hosts);
       }
       table.push_back(std::move(cells));
     }
-    std::vector<size_t> width(verbose ? 6 : 4, 0);
+    std::vector<size_t> width(verbose ? 7 : 4, 0);
     for (const auto& cells : table) for (size_t c = 0; c < cells.size(); c++) width[c] = std::max(width[c], cells[c].size());
     for (const auto& cells : table) {
       std::string line;
